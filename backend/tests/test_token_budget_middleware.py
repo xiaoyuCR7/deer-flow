@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from langchain.agents import create_agent
+from langchain.agents.middleware.types import ModelResponse
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool as as_tool
@@ -260,6 +261,30 @@ class TestTokenBudgetHardStop:
         # content must have the warning appended
         assert "Thinking" in msgs[0].content
         assert "TOKEN BUDGET EXCEEDED" in msgs[0].content
+
+    def test_hard_stop_keeps_the_completed_idless_function_call_block(self):
+        # A structured result can complete the later of two same-name calls.
+        # The id-less Gemini block that stays must be that call, not the earlier one.
+        config = TokenBudgetConfig(max_tokens=100000, hard_stop_threshold=1.0, enabled=True)
+        mw = TokenBudgetMiddleware.from_config(config)
+        first = {"type": "function_call", "name": "bash", "args": {"command": "echo first"}}
+        second = {"type": "function_call", "name": "bash", "args": {"command": "echo second"}}
+        message = AIMessage(
+            id="test-msg",
+            content=[first, second],
+            tool_calls=[
+                {"id": "b1", "name": "bash", "args": {"command": "echo first"}},
+                {"id": "b2", "name": "bash", "args": {"command": "echo second"}},
+            ],
+            usage_metadata={"input_tokens": 105000, "output_tokens": 10, "total_tokens": 105010},
+        )
+        runtime = _make_runtime()
+        mw._record_pending_model_call(runtime, ModelResponse(result=[message, ToolMessage(content="ok", tool_call_id="b2", name="bash")]))
+
+        stopped = mw._apply({"messages": [message]}, runtime)["messages"][0]
+
+        assert [call["id"] for call in stopped.tool_calls] == ["b2"]
+        assert [block for block in stopped.content if isinstance(block, dict) and block.get("type") == "function_call"] == [second]
 
     def test_hard_stop_drops_provider_tool_call_content_blocks(self):
         # Anthropic keeps tool_use blocks in content; one left behind without a

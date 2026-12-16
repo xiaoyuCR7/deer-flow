@@ -862,6 +862,26 @@ async def test_takeover_middleware_unregistered_preserves_siblings_and_assembly_
     assert takeover_mws_on[0]._takeover_tool_registered is True
 
 
+def test_takeover_keeps_the_later_valid_idless_function_call_block():
+    # Gemini function_call blocks have no id. Keeping a later valid takeover
+    # must not leave the earlier invalid call's arguments in content.
+    first = {"type": "function_call", "name": "computer_request_takeover", "args": {"reason": ""}}
+    second = {"type": "function_call", "name": "computer_request_takeover", "args": {"reason": "Valid second"}}
+    message = AIMessage(
+        content=["need you", first, second],
+        tool_calls=[
+            {"id": "tc_i", "name": "computer_request_takeover", "args": {"reason": ""}},
+            {"id": "tc_v", "name": "computer_request_takeover", "args": {"reason": "Valid second"}},
+        ],
+    )
+    runtime = SimpleNamespace(context={})
+
+    patched = ComputerTakeoverMiddleware(takeover_tool_registered=True).after_model({"messages": [message]}, runtime)["messages"][0]
+
+    assert [call["id"] for call in patched.tool_calls] == ["tc_v"]
+    assert [block for block in patched.content if isinstance(block, dict)] == [second]
+
+
 @pytest.mark.asyncio
 async def test_takeover_middleware_invalid_only_does_not_drop_siblings():
     _, _, session = await _start_session()

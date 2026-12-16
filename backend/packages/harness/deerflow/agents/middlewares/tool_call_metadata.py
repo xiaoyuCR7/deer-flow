@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from typing import Any
 
 from langchain_core.messages import AIMessage
@@ -47,26 +46,39 @@ def _tool_call_block_id_keys(block: Any) -> tuple[str, ...] | None:
     return _CONTENT_TOOL_CALL_ID_KEYS.get(block_type) if isinstance(block_type, str) else None
 
 
-def _sync_content_tool_call_blocks(content: Any, retained_calls: list[dict[str, Any]]) -> Any:
+def _usable_call_id(call: dict[str, Any]) -> str | None:
+    value = call.get("id")
+    return value if isinstance(value, str) and value else None
+
+
+def _sync_content_tool_call_blocks(
+    content: Any,
+    retained_calls: list[dict[str, Any]],
+    *,
+    original_calls: list[dict[str, Any]],
+) -> Any:
     """Drop content tool-call blocks whose call is no longer on the message.
 
     A block left behind is sent as a tool call with no matching tool result,
     which Anthropic and the OpenAI Responses API reject on every later request
-    for the thread. Blocks without an id (Gemini-style ``function_call``) pair
-    by name, in order, with the retained calls that no id-bearing block already
-    matched. Returns ``content`` itself when no block is dropped.
+    for the thread. Blocks without an id (Gemini-style ``function_call``) line
+    up, in order, with the original calls that no id-bearing block already
+    represents. The block stays only when that call is still retained, so
+    keeping the later of two same-name calls does not leave the earlier call's
+    arguments in content. Returns ``content`` itself when no block is dropped.
     """
     if not isinstance(content, list):
         return content
 
-    retained_ids = {call["id"] for call in retained_calls if isinstance(call.get("id"), str) and call["id"]}
+    retained_ids = {call_id for call in retained_calls if (call_id := _usable_call_id(call))}
+    retained_without_id = [call for call in retained_calls if _usable_call_id(call) is None]
     # (block, is a tool-call block, the call id it carries or None when id-less)
     entries: list[tuple[Any, bool, str | None]] = []
     for block in content:
         id_keys = _tool_call_block_id_keys(block)
         entries.append((block, id_keys is not None, _content_block_call_id(block, id_keys) if id_keys is not None else None))
-    matched_ids = {call_id for _, _, call_id in entries if call_id in retained_ids}
-    idless_budget = Counter(call["name"] for call in retained_calls if isinstance(call.get("name"), str) and not (isinstance(call.get("id"), str) and call["id"] in matched_ids))
+    represented_ids = {call_id for _, is_tool_call_block, call_id in entries if is_tool_call_block and call_id}
+    pending = [call for call in original_calls if _usable_call_id(call) not in represented_ids]
 
     synced: list[Any] = []
     for block, is_tool_call_block, call_id in entries:
@@ -77,10 +89,22 @@ def _sync_content_tool_call_blocks(content: Any, retained_calls: list[dict[str, 
             if call_id in retained_ids:
                 synced.append(block)
             continue
+        if not pending:
+            continue
+        paired = pending.pop(0)
         name = block.get("name")
-        if isinstance(name, str) and idless_budget[name] > 0:
-            idless_budget[name] -= 1
-            synced.append(block)
+        paired_id = _usable_call_id(paired)
+        if not isinstance(name, str) or name != paired.get("name"):
+            continue
+        if paired_id is not None:
+            if paired_id in retained_ids:
+                synced.append(block)
+            continue
+        for index, candidate in enumerate(retained_without_id):
+            if candidate.get("name") == name:
+                del retained_without_id[index]
+                synced.append(block)
+                break
     return content if len(synced) == len(content) else synced
 
 
@@ -102,8 +126,9 @@ def clone_ai_message_with_tool_calls(
 
     update: dict[str, Any] = {"tool_calls": tool_calls}
     invalid_tool_calls = [tc for tc in (getattr(message, "invalid_tool_calls", None) or []) if isinstance(tc, dict)]
+    original_calls = [tc for tc in [*(getattr(message, "tool_calls", None) or []), *invalid_tool_calls] if isinstance(tc, dict)]
     source_content = content if content is not None else message.content
-    synced_content = _sync_content_tool_call_blocks(source_content, [*tool_calls, *invalid_tool_calls])
+    synced_content = _sync_content_tool_call_blocks(source_content, [*tool_calls, *invalid_tool_calls], original_calls=original_calls)
     if content is not None or synced_content is not message.content:
         update["content"] = synced_content
 
